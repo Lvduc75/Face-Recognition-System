@@ -25,12 +25,65 @@ class FaceEngine:
         )
         self.recognizer = cv2.FaceRecognizerSF.create(recognizer_model, "")
 
-    def detect_faces(self, frame):
-        height, width = frame.shape[:2]
-        self.detector.setInputSize((width, height))
-        _, faces = self.detector.detect(frame)
+    def detect_faces(self, frame, max_side=640):
+        if frame is None:
+            return []
+
+        detect_frame = np.asarray(frame)
+        if detect_frame.size == 0:
+            return []
+
+        if detect_frame.dtype != np.uint8:
+            detect_frame = np.clip(detect_frame, 0, 255).astype(np.uint8)
+
+        if detect_frame.ndim == 2:
+            detect_frame = cv2.cvtColor(detect_frame, cv2.COLOR_GRAY2BGR)
+        elif detect_frame.ndim == 3:
+            channels = detect_frame.shape[2]
+            if channels == 4:
+                detect_frame = cv2.cvtColor(detect_frame, cv2.COLOR_BGRA2BGR)
+            elif channels == 3:
+                detect_frame = np.ascontiguousarray(detect_frame)
+            else:
+                return []
+        else:
+            return []
+
+        detect_frame = np.ascontiguousarray(detect_frame)
+        if detect_frame.ndim != 3 or detect_frame.shape[2] != 3:
+            return []
+
+        height, width = detect_frame.shape[:2]
+        if height <= 0 or width <= 0:
+            return []
+
+        scale = 1.0
+        if max(height, width) > max_side:
+            scale = max_side / float(max(height, width))
+            detect_width = max(1, int(round(width * scale)))
+            detect_height = max(1, int(round(height * scale)))
+            detect_frame = cv2.resize(
+                detect_frame,
+                (detect_width, detect_height),
+                interpolation=cv2.INTER_LINEAR,
+            )
+            detect_frame = np.ascontiguousarray(detect_frame)
+            self.detector.setInputSize((detect_width, detect_height))
+        else:
+            self.detector.setInputSize((width, height))
+
+        try:
+            _, faces = self.detector.detect(detect_frame)
+        except Exception:
+            return []
+
         if faces is None:
             return []
+
+        if scale != 1.0:
+            faces = faces.copy()
+            faces[:, :-1] /= scale
+
         return faces
 
     def align_crop(self, frame, face):
@@ -45,16 +98,27 @@ class FaceEngine:
         )
 
     def get_bbox(self, face_data):
-        return face_data[0:4].astype(int)
+        bbox = np.asarray(face_data[0:4], dtype=np.float32)
+        bbox = np.nan_to_num(bbox, nan=0.0, posinf=0.0, neginf=0.0)
+        return tuple(int(round(value)) for value in bbox)
 
-    def recognize(self, frame, known_faces, threshold=0.5):
-        faces = self.detect_faces(frame)
+    def recognize(self, frame, known_faces, threshold=0.5, max_side=640):
+        faces = self.detect_faces(frame, max_side=max_side)
         if faces is None or len(faces) == 0:
             return None
 
         face = faces[0]
         aligned = self.align_crop(frame, face)
         feature = self.extract_feature(aligned)
+
+        if not known_faces:
+            return {
+                "bbox": self.get_bbox(face),
+                "feature": feature,
+                "matched_id": "Unknown",
+                "matched_name": "Unknown",
+                "score": 0.0,
+            }
 
         matched_id = "Unknown"
         matched_name = "Unknown"

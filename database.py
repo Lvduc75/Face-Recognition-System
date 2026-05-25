@@ -40,8 +40,62 @@ class Database:
             """
         )
 
+        self._migrate_students_table(conn)
+
         conn.commit()
         conn.close()
+
+    def _migrate_students_table(self, conn):
+        cursor = conn.cursor()
+        cursor.execute("PRAGMA table_info(students)")
+        columns = cursor.fetchall()
+
+        if not columns:
+            return
+
+        id_column_type = None
+        for column in columns:
+            if column[1] == "student_id":
+                id_column_type = (column[2] or "").upper()
+                break
+
+        cursor.execute("SELECT COUNT(*) FROM students WHERE student_id IS NULL")
+        has_null_ids = cursor.fetchone()[0] > 0
+
+        if id_column_type == "INTEGER" and not has_null_ids:
+            return
+
+        cursor.execute("ALTER TABLE students RENAME TO students_legacy")
+        cursor.execute(
+            """
+            CREATE TABLE students (
+                student_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                feature BLOB NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+
+        cursor.execute(
+            """
+            SELECT name, feature, created_at
+            FROM students_legacy
+            ORDER BY rowid
+            """
+        )
+        legacy_rows = cursor.fetchall()
+
+        for name, feature, created_at in legacy_rows:
+            cursor.execute(
+                """
+                INSERT INTO students (name, feature, created_at)
+                VALUES (?, ?, COALESCE(?, CURRENT_TIMESTAMP))
+                """,
+                (name, feature, created_at),
+            )
+
+        cursor.execute("DROP TABLE students_legacy")
 
     def save_student(self, name, feature):
         """
@@ -97,17 +151,29 @@ class Database:
         all_faces = {}
         for row in rows:
             student_id, name, feature_blob = row
-            # Skip rows with missing student_id (avoid None)
+            # Skip malformed rows from older database versions.
             if student_id is None:
                 continue
-            feature = np.frombuffer(feature_blob, dtype=np.float32).reshape(1, -1)
-            all_faces[int(student_id)] = {"name": name, "feature": feature}
+            try:
+                student_id_int = int(student_id)
+                feature = np.frombuffer(feature_blob, dtype=np.float32).reshape(1, -1)
+            except (TypeError, ValueError):
+                continue
+            all_faces[student_id_int] = {"name": name, "feature": feature}
         return all_faces
 
     def get_students_count(self):
         conn = self._connect()
         cursor = conn.cursor()
         cursor.execute("SELECT COUNT(*) FROM students")
+        count = cursor.fetchone()[0]
+        conn.close()
+        return count
+
+    def get_valid_students_count(self):
+        conn = self._connect()
+        cursor = conn.cursor()
+        cursor.execute("SELECT COUNT(*) FROM students WHERE student_id IS NOT NULL")
         count = cursor.fetchone()[0]
         conn.close()
         return count

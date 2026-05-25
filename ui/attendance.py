@@ -1,27 +1,37 @@
 import streamlit as st
 
 
-def render_attendance(db, last_match, location):
+def render_attendance(db, processor, location):
     st.subheader("Attendance check-in")
 
-    can_check_in = bool(last_match) and last_match.get("matched_id") != "Unknown"
+    current_match = None
+    current_error = None
+    if processor:
+        with processor.lock:
+            current_match = processor.last_match
+            current_error = processor.last_error
+
+    can_check_in = bool(current_match) and current_match.get("matched_id") != "Unknown"
+
+    if current_error:
+        st.error(f"Camera/inference error: {current_error}")
 
     if can_check_in:
         st.success(
-            f"Detected: {last_match['matched_name']} ({last_match['score']:.2f})"
+            f"Detected: {current_match['matched_name']} ({current_match['score']:.2f})"
         )
     else:
-        st.info("No known face detected yet.")
+        st.info("No known face matched yet.")
 
     if st.button("Check in", disabled=not can_check_in):
         db.log_attendance(
-            last_match["matched_id"], location, float(last_match["score"])
+            current_match["matched_id"], location, float(current_match["score"])
         )
         st.success("Attendance logged.")
 
     st.markdown("### Recent attendance")
     recent = db.get_attendance_recent(limit=10)
     if recent:
-        st.dataframe(recent, use_container_width=True)
+        st.dataframe(recent, width="stretch", hide_index=True)
     else:
-        st.info("No attendance records yet.")
+        st.caption("No attendance records yet.")

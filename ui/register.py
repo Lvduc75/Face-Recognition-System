@@ -20,7 +20,7 @@ def _render_preview(frame, engine):
         )
 
     preview_rgb = cv2.cvtColor(preview, cv2.COLOR_BGR2RGB)
-    st.image(preview_rgb, caption="Preview", use_container_width=True)
+    st.image(preview_rgb, caption="Preview", width="stretch")
 
 
 def render_register(db, engine, latest_frame, threshold):
@@ -69,7 +69,7 @@ def render_student_list(db):
         {"student_id": student_id, "name": data["name"]}
         for student_id, data in students.items()
     ]
-    st.dataframe(table, use_container_width=True)
+    st.dataframe(table, width="stretch")
 
     options = [""] + [f"{sid} - {data['name']}" for sid, data in students.items()]
     selected = st.selectbox("Delete student", options)

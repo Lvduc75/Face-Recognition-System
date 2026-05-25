@@ -29,20 +29,25 @@ def get_db():
 
 class FaceVideoProcessor(VideoProcessorBase):
     def __init__(self):
-        self.engine = FaceEngine()
+        self.engine = get_engine()
         self.lock = threading.Lock()
         self.last_time = time.time()
         self.fps = 0.0
         self.known_faces = {}
         self.threshold = 0.5
+        self.detect_max_side = 640
         self.latest_frame = None
+        self.last_seen_face = False
         self.last_match = None
+        self.last_recognized_match = None
+        self.last_status = "No face detected yet."
         self.last_error = None
 
-    def set_params(self, known_faces, threshold):
+    def set_params(self, known_faces, threshold, detect_max_side=640):
         with self.lock:
             self.known_faces = known_faces
             self.threshold = threshold
+            self.detect_max_side = detect_max_side
 
     def recv(self, frame):
         img = frame.to_ndarray(format="bgr24")
@@ -51,8 +56,14 @@ class FaceVideoProcessor(VideoProcessorBase):
             with self.lock:
                 known_faces = self.known_faces
                 threshold = self.threshold
+                detect_max_side = self.detect_max_side
 
-            result = self.engine.recognize(img, known_faces, threshold)
+            result = self.engine.recognize(
+                img,
+                known_faces,
+                threshold,
+                max_side=detect_max_side,
+            )
 
             now = time.time()
             dt = now - self.last_time
@@ -61,16 +72,20 @@ class FaceVideoProcessor(VideoProcessorBase):
             self.last_time = now
 
             if result:
-                bbox = result["bbox"]
+                bbox = tuple(int(value) for value in result["bbox"])
                 matched_id = result["matched_id"]
                 matched_name = result["matched_name"]
                 score = result["score"]
                 color = (0, 255, 0) if matched_id != "Unknown" else (0, 0, 255)
 
+                x1, y1, w_box, h_box = bbox
+                x2 = x1 + w_box
+                y2 = y1 + h_box
+
                 cv2.rectangle(
                     img,
-                    (bbox[0], bbox[1]),
-                    (bbox[0] + bbox[2], bbox[1] + bbox[3]),
+                    (x1, y1),
+                    (x2, y2),
                     color,
                     2,
                 )
@@ -79,7 +94,7 @@ class FaceVideoProcessor(VideoProcessorBase):
                 cv2.putText(
                     img,
                     label,
-                    (bbox[0], max(0, bbox[1] - 10)),
+                    (x1, max(0, y1 - 10)),
                     cv2.FONT_HERSHEY_SIMPLEX,
                     0.7,
                     color,
@@ -89,11 +104,20 @@ class FaceVideoProcessor(VideoProcessorBase):
 
             with self.lock:
                 self.latest_frame = img.copy()
+                self.last_seen_face = result is not None
                 self.last_match = result
+                if result and result.get("matched_id") != "Unknown":
+                    self.last_recognized_match = result
+                    self.last_status = f"Detected: {result['matched_name']} | Score: {result['score']:.2f}"
+                elif result:
+                    self.last_status = "Face detected, but not matched yet."
+                else:
+                    self.last_status = "No face detected yet."
                 self.last_error = None
         except Exception as exc:
             with self.lock:
                 self.last_error = str(exc)
+                self.last_status = f"Video error: {exc}"
 
         return av.VideoFrame.from_ndarray(img, format="bgr24")
 
@@ -122,20 +146,17 @@ def main():
     )
     shared_state["threshold"] = threshold
 
-    quality = st.sidebar.selectbox("Quality", ["Low", "Medium", "High"], index=1)
-    # Preset mapping: Low -> 640x480@15, Medium -> 640x480@20, High -> 1280x720@30
-    if quality == "Low":
-        width, height, target_fps = 640, 480, 15
-    elif quality == "Medium":
-        width, height, target_fps = 640, 480, 20
-    else:
-        width, height, target_fps = 1280, 720, 30
-
-    # Optional explicit resolution selector for advanced users
-    resolution = st.sidebar.selectbox(
-        "Camera resolution (override)", [f"{width}x{height}", "640x480", "1280x720"], index=0
-    )
-    width, height = [int(value) for value in resolution.split("x")]
+    quality = st.sidebar.selectbox("Quality", ["Low", "Medium", "High"], index=2)
+    quality_presets = {
+        "Low": {"width": 640, "height": 480, "fps": 15, "detect_max_side": 480},
+        "Medium": {"width": 960, "height": 540, "fps": 20, "detect_max_side": 640},
+        "High": {"width": 1280, "height": 720, "fps": 24, "detect_max_side": 720},
+    }
+    preset = quality_presets[quality]
+    width = preset["width"]
+    height = preset["height"]
+    target_fps = preset["fps"]
+    detect_max_side = preset["detect_max_side"]
 
     location = st.sidebar.text_input(
         "Location", value="Main gate - Zone A", disabled=True
@@ -167,31 +188,31 @@ def main():
                 "audio": False,
             },
             video_processor_factory=FaceVideoProcessor,
-            async_processing=False,
+            async_processing=True,
         )
 
         processor = webrtc_ctx.video_processor if webrtc_ctx else None
         if processor:
-            processor.set_params(shared_state["known_faces"], threshold)
+            processor.set_params(
+                shared_state["known_faces"],
+                threshold,
+                detect_max_side=detect_max_side,
+            )
 
-        last_match = None
         fps_value = 0.0
         last_error = None
+        status_message = "No face detected yet."
         if processor:
             with processor.lock:
-                last_match = processor.last_match
                 fps_value = processor.fps
                 last_error = processor.last_error
+            status_message = processor.last_status
+        shared_state["fps"] = fps_value
 
         if last_error:
             st.error(f"Video error: {last_error}")
-        elif last_match:
-            last = last_match
-            st.info(
-                f"Detected: {last['matched_name']} | Score: {last['score']:.2f}"
-            )
         else:
-            st.info("No face detected yet.")
+            st.info(status_message)
 
         st.caption(f"FPS: {fps_value:.1f}")
 
@@ -199,6 +220,8 @@ def main():
     if processor:
         with processor.lock:
             latest_frame = None if processor.latest_frame is None else processor.latest_frame.copy()
+
+    shared_state["latest_frame"] = latest_frame
 
     with tab_register:
         saved = render_register(db, engine, latest_frame, shared_state["threshold"])
@@ -210,7 +233,7 @@ def main():
             shared_state["known_faces"] = db.get_all_students()
 
     with tab_attendance:
-        render_attendance(db, last_match, location)
+        render_attendance(db, processor, location)
 
     with tab_dashboard:
         render_dashboard(db)
@@ -221,6 +244,13 @@ def main():
         status_placeholder.warning("Camera: Stopped")
 
     fps_placeholder.metric("FPS", f"{fps_value:.1f}")
+
+    if webrtc_ctx and webrtc_ctx.state.playing:
+        last_refresh = st.session_state.get("live_refresh_ts", 0.0)
+        now = time.monotonic()
+        if now - last_refresh >= 0.5:
+            st.session_state.live_refresh_ts = now
+            st.rerun()
 
 
 if __name__ == "__main__":
