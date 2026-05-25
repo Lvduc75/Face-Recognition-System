@@ -1,0 +1,6 @@
+streamlit>=1.32
+streamlit-webrtc>=0.47
+opencv-contrib-python>=4.7.0
+numpy>=1.21
+Pillow>=8.0
+av>=10.0
